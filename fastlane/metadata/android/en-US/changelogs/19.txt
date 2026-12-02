@@ -1,0 +1,10 @@
+Improved
+* Offline speech recognition handles cancel and stop per request, verifies model files by SHA-256, and falls back to the official sherpa-onnx files if the release assets are missing
+* Wake word detection uses 80 ms audio frames as the openWakeWord model expects
+* Timers survive app restarts and reboots and ring through an alarm when the app is not running
+* Permissions are only requested when they are actually missing
+
+Fixed
+* Speech recognition service sessions can no longer deliver results to a later session
+* Navigation to places with special characters
+* Opening apps by name
