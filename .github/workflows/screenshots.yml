@@ -39,7 +39,7 @@ jobs:
           target: default
           arch: x86_64
           profile: Nexus 5X
-          script: ./gradlew connectedCheck -P android.testInstrumentationRunnerArguments.class=org.stypox.dicio.screenshot.ScreenshotTakerTest
+          script: ./gradlew connectedCheck -PincludeX86TestAbi=true -Pandroid.testInstrumentationRunnerArguments.class=org.stypox.dicio.screenshot.ScreenshotTakerTest
 
       - name: Print git status
         run: git status

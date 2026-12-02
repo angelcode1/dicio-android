@@ -9,9 +9,10 @@ class FakeWakeDeviceWrapper : WakeDeviceWrapper {
     override val state: StateFlow<WakeState?> = MutableStateFlow(null)
     override val isHeyDicio: StateFlow<Boolean> = MutableStateFlow(true)
 
+    override suspend fun awaitInitialized() = Unit
     override fun download() {}
     override fun processFrame(audio16bitPcm: ShortArray): Boolean = false
-    override fun frameSize(): Int = 1312
+    override fun frameSize(): Int = 1280
     override fun reinitialize() {}
     override fun reinitializeToReleaseResources() {}
 }

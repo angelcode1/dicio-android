@@ -43,7 +43,6 @@ class OpenWakeWordDevice(
     private val allModelFiles: List<FileToDownload>
         get() = if (userWakeFile.isFile) listOf(melFile, embFile) else listOf(melFile, embFile, wakeFile)
 
-    private val audio = FloatArray(OwwModel.MEL_INPUT_COUNT)
     private val modelLock = Any()
     private var model: OwwModel? = null
 
@@ -87,12 +86,6 @@ class OpenWakeWordDevice(
     }
 
     override fun processFrame(audio16bitPcm: ShortArray): Boolean {
-        if (audio16bitPcm.size != OwwModel.MEL_INPUT_COUNT) {
-            throw IllegalArgumentException(
-                "OwwModel can only process audio frames of ${OwwModel.MEL_INPUT_COUNT} samples"
-            )
-        }
-
         return synchronized(modelLock) {
             if (destroyed.get()) throw IOException("Wake word device has been destroyed")
 
@@ -118,15 +111,11 @@ class OpenWakeWordDevice(
                 }
             }
 
-            for (i in 0..<OwwModel.MEL_INPUT_COUNT) {
-                audio[i] = audio16bitPcm[i].toFloat() / 32768.0f
-            }
-
-            activeModel!!.processFrame(audio) > 0.8f
+            activeModel!!.processFrame(audio16bitPcm) > 0.8f
         }
     }
 
-    override fun frameSize(): Int = OwwModel.MEL_INPUT_COUNT
+    override fun frameSize(): Int = WakeAudioWindow.FRAME_SAMPLES
 
     override fun isOccupyingResources(): Boolean = synchronized(modelLock) { model != null }
 

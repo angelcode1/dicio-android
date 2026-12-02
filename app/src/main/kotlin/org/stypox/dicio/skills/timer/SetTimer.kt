@@ -1,62 +1,61 @@
 package org.stypox.dicio.skills.timer
 
 import android.os.CountDownTimer
-import androidx.compose.runtime.LongState
-import androidx.compose.runtime.mutableLongStateOf
+import android.os.SystemClock
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
 import java.time.Duration
-
+import kotlinx.coroutines.delay
 
 class SetTimer(
     duration: Duration,
     name: String?,
-    onMillisTickCallback: (Long) -> Unit,
-    onSecondsTickCallback: (Long) -> Unit,
-    onExpiredCallback: (String?) -> Unit,
-    val onCancelCallback: (SetTimer) -> Unit
+    private val onMillisTickCallback: (Long) -> Unit,
+    private val onSecondsTickCallback: (Long) -> Unit,
+    private val onExpiredCallback: (String?) -> Unit,
+    private val onCancelCallback: (SetTimer) -> Unit,
 ) {
-    val name: String? = name?.trim { it <= ' ' }
-    private val _lastTickMillis = mutableLongStateOf(duration.toMillis())
-    val lastTickMillis: Long get() = _lastTickMillis.longValue
-    val lastTickMillisState: LongState get() = _lastTickMillis
+    val name: String? = name?.trim()
+    private val deadline = SystemClock.elapsedRealtime() + duration.toMillis()
+    private var frozenMillis: Long? = null
+    val lastTickMillis: Long get() = frozenMillis ?: (deadline - SystemClock.elapsedRealtime())
 
-    private val countDownTimer = object : CountDownTimer(
-        duration.toMillis() + RINGTONE_DURATION_MILLIS,
-        TIMER_TICK_MILLIS
-    ) {
-        override fun onTick(millisUntilFinished: Long) {
-            val prevLastTickMillis = _lastTickMillis.longValue
-            val newLastTickMillis = millisUntilFinished - RINGTONE_DURATION_MILLIS
-            _lastTickMillis.longValue = newLastTickMillis
+    @Composable
+    fun displayMillis(): Long = produceState(lastTickMillis, this) {
+        while (frozenMillis == null) {
+            value = lastTickMillis
+            delay(100)
+        }
+        value = lastTickMillis
+    }.value
 
-            if (prevLastTickMillis >= 0) {
-                // round up to the nearest second
-                val prevLastTickSeconds = (prevLastTickMillis + 999) / 1000
-                val lastTickSeconds = (newLastTickMillis + 999) / 1000
-
-                if (prevLastTickSeconds != lastTickSeconds) {
-                    onSecondsTickCallback(lastTickSeconds)
-                }
-                if (newLastTickMillis < 0) {
-                    onExpiredCallback(name)
-                }
-            }
-
-            onMillisTickCallback(newLastTickMillis)
+    private var ringing: CountDownTimer? = null
+    private val countdown = object : CountDownTimer(duration.toMillis().coerceAtLeast(1), 1000) {
+        override fun onTick(remaining: Long) {
+            val seconds = (remaining + 999) / 1000
+            if (seconds in 1..5) onSecondsTickCallback(seconds)
         }
 
-        override fun onFinish() {
-            onMillisTickCallback(-RINGTONE_DURATION_MILLIS)
-            onCancelCallback(this@SetTimer)
-        }
-    }.apply { start() }
-
-    fun cancel() {
-        countDownTimer.cancel()
-        onCancelCallback(this)
+        override fun onFinish() = expire()
     }
 
-    companion object {
-        private const val TIMER_TICK_MILLIS = 100L // milliseconds
-        private const val RINGTONE_DURATION_MILLIS = 30000L // 30 seconds of ringtone
+    fun start() { countdown.start() }
+
+    fun expire() {
+        if (ringing != null || frozenMillis != null) return
+        countdown.cancel()
+        onExpiredCallback(name)
+        ringing = object : CountDownTimer(30_000, 1000) {
+            override fun onTick(remaining: Long) = onMillisTickCallback(lastTickMillis)
+            override fun onFinish() = this@SetTimer.cancel()
+        }.also { it.start() }
+    }
+
+    fun cancel() {
+        if (frozenMillis != null) return
+        frozenMillis = lastTickMillis
+        countdown.cancel()
+        ringing?.cancel()
+        onCancelCallback(this)
     }
 }

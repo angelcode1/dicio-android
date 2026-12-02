@@ -41,14 +41,18 @@ android {
 
         ndk {
             abiFilters += "arm64-v8a"
+            if (providers.gradleProperty("includeX86TestAbi").orNull == "true") {
+                abiFilters += "x86_64"
+            }
         }
     }
 
     buildTypes {
         debug {
             val normalizedGitBranch = gitBranch()
-                .replaceFirst("^[^A-Za-z]+", "")
+                .replaceFirst(Regex("^[^A-Za-z]+"), "")
                 .replace(Regex("[^0-9A-Za-z]+"), "")
+                .ifEmpty { "dev" }
             applicationIdSuffix = ".$normalizedGitBranch"
             versionNameSuffix = "-$normalizedGitBranch"
 
@@ -153,6 +157,7 @@ dependencies {
     implementation(libs.hilt.navigation.compose)
     ksp(libs.hilt.android.compiler)
     androidTestImplementation(libs.hilt.android.testing)
+    add("kspAndroidTest", libs.hilt.android.compiler)
     testImplementation(libs.hilt.android.testing)
     testAnnotationProcessor(libs.hilt.android.compiler)
 
@@ -163,7 +168,8 @@ dependencies {
     implementation(libs.kotlin.serialization)
     implementation(libs.navigation)
 
-    // Model files are downloaded directly on first use, avoiding on-device tar.bz2 extraction.
+    // The official archive is used when the individual release assets are unavailable.
+    implementation("org.apache.commons:commons-compress:1.28.0")
     implementation("com.k2fsa:sherpa-onnx:1.13.2@aar")
 
     implementation(libs.litert)
@@ -197,5 +203,13 @@ configurations.configureEach {
 }
 
 fun gitBranch(): String {
+    // Linked worktrees have a .git pointer file. JGit's Git.open(rootDir) only
+    // handles regular checkouts in the version loaded by the settings plugin.
+    if (rootDir.resolve(".git").isFile) {
+        return providers.exec {
+            workingDir(rootDir)
+            commandLine("git", "rev-parse", "--abbrev-ref", "HEAD")
+        }.standardOutput.asText.get().trim()
+    }
     return Git.open(rootDir).use { it.repository.branch }
 }

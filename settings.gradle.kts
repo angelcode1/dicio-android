@@ -131,15 +131,23 @@ for (repo in includeGitRepos) {
         // and doesn't clone the repo again if the remote changed, so we need to do it manually
         val file = File("$rootDir/checkouts/${repo.name}")
         if (file.isDirectory) {
-            val git = Git.open(file)
-            val sameRemote = git.remoteList().call()
-                .any { rem -> rem.urIs.any { uri -> uri.toString() == repo.uri } }
-            if (sameRemote) {
-                // the commit may have changed, fetch again
-                git.fetch().call()
-            } else {
-                // the remote changed, delete the repository and start from scratch
-                println("Git: remote for ${repo.name} changed, deleting the current folder")
+            val matchingRemote = Git.open(file).use { git ->
+                val sameRemote = git.remoteList().call()
+                    .any { remote -> remote.urIs.any { it.toString() == repo.uri } }
+                if (!sameRemote) return@use false
+                val commitPresent = git.repository.newObjectReader().use { reader ->
+                    reader.has(org.eclipse.jgit.lib.ObjectId.fromString(repo.commit))
+                }
+                if (!commitPresent) {
+                    check(!gradle.startParameter.isOffline) {
+                        "Missing ${repo.name} commit ${repo.commit} in offline checkout"
+                    }
+                    git.fetch().call()
+                }
+                true
+            }
+            if (!matchingRemote) {
+                println("Git: remote for ${repo.name} changed, replacing checkout")
                 file.deleteRecursively()
             }
         }

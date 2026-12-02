@@ -3,7 +3,6 @@ package org.stypox.dicio.skills.timer
 import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LongState
 import org.dicio.numbers.ParserFormatter
 import org.dicio.skill.context.SkillContext
 import org.dicio.skill.skill.AlwaysBestScore
@@ -27,7 +26,7 @@ import kotlin.math.absoluteValue
 sealed interface TimerOutput : SkillOutput {
     class Set(
         private val milliseconds: Long,
-        private val lastTickMillis: LongState,
+        private val lastTickMillis: @Composable () -> Long,
         private val name: String?
     ) : TimerOutput {
         override fun getSpeechOutput(ctx: SkillContext): String = formatStringWithName(
@@ -39,7 +38,7 @@ sealed interface TimerOutput : SkillOutput {
             Headline(
                 text = getFormattedDuration(
                     ctx.parserFormatter!!,
-                    lastTickMillis.longValue,
+                    lastTickMillis(),
                     false,
                 ),
             )
@@ -97,7 +96,7 @@ sealed interface TimerOutput : SkillOutput {
 
     class ConfirmCancel(
         private val yesNoData: StandardRecognizerData<Sentences.UtilYesNo>,
-        private val onConfirm: () -> SkillOutput,
+        private val onConfirm: suspend () -> SkillOutput,
     ) : TimerOutput, HeadlineSpeechSkillOutput {
         override fun getSpeechOutput(ctx: SkillContext): String =
             ctx.getString(R.string.skill_timer_confirm_cancel)

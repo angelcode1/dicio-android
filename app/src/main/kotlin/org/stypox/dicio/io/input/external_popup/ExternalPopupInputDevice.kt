@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -90,16 +91,20 @@ class ExternalPopupInputDevice(
 
     override suspend fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
+        val previous = _state.getAndUpdate { ExternalPopupState.NotAvailable }
+        (previous as? ExternalPopupState.WaitingForResult)?.listener?.invoke(
+            InputEvent.Error(IllegalStateException("Speech input device was replaced"))
+        )
         scope.cancel()
     }
 
-    private fun getIntent(): Intent {
+    private fun getIntent(languageTag: String? = null): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeWithCountry.toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag ?: localeWithCountry.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PROMPT, context.getString(R.string.stt_say_something))
         }
     }
@@ -112,7 +117,7 @@ class ExternalPopupInputDevice(
         }
     }
 
-    private fun startListening(eventListener: (InputEvent) -> Unit): Boolean {
+    fun startListening(eventListener: (InputEvent) -> Unit, languageTag: String? = null): Boolean {
         if (destroyed.get()) return false
 
         val waiting = ExternalPopupState.WaitingForResult(eventListener)
@@ -129,7 +134,7 @@ class ExternalPopupInputDevice(
         }
 
         return try {
-            if (activityForResultManager.launch(getIntent(), this::onActivityResult)) {
+            if (activityForResultManager.launch(getIntent(languageTag), this::onActivityResult)) {
                 true
             } else {
                 val error = IllegalStateException("No active Activity is available to launch STT")
@@ -149,20 +154,17 @@ class ExternalPopupInputDevice(
         val confidences = result.data?.getFloatArrayExtra(RecognizerIntent.EXTRA_CONFIDENCE_SCORES)
 
         if (result.resultCode == RESULT_OK && !results.isNullOrEmpty()) {
-            _state.compareAndSet(waiting, stateFromResolveActivity())
+            if (!_state.compareAndSet(waiting, stateFromResolveActivity())) return
             if (results.size == confidences?.size) {
                 waiting.listener(InputEvent.Final(results.zip(confidences.toList())))
             } else {
                 waiting.listener(InputEvent.Final(results.map { Pair(it, 1.0f) }))
             }
         } else if (result.resultCode == RESULT_CANCELED) {
-            _state.compareAndSet(waiting, stateFromResolveActivity())
+            if (!_state.compareAndSet(waiting, stateFromResolveActivity())) return
             waiting.listener(InputEvent.None)
         } else {
-            _state.compareAndSet(
-                waiting,
-                ExternalPopupState.ErrorActivityResult(result.resultCode)
-            )
+            if (!_state.compareAndSet(waiting, ExternalPopupState.ErrorActivityResult(result.resultCode))) return
             waiting.listener(InputEvent.Error(ResultCodeException(result.resultCode)))
         }
     }

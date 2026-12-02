@@ -52,20 +52,16 @@ class OpenSkill(correspondingSkillInfo: SkillInfo, data: StandardRecognizerData<
             var bestDistance = Int.MAX_VALUE
             var bestApplicationInfo: ApplicationInfo? = null
 
+            val query = StringUtils.cleanStringForDistance(appName)
             for (resolveInfo in resolveInfos) {
-                try {
-                    val currentApplicationInfo: ApplicationInfo = packageManager.getApplicationInfo(
-                        resolveInfo.activityInfo.packageName, PackageManager.GET_META_DATA
-                    )
-                    val currentDistance = StringUtils.customStringDistance(
-                        appName,
-                        packageManager.getApplicationLabel(currentApplicationInfo).toString()
-                    )
-                    if (currentDistance < bestDistance) {
-                        bestDistance = currentDistance
-                        bestApplicationInfo = currentApplicationInfo
-                    }
-                } catch (ignored: PackageManager.NameNotFoundException) {
+                val info = resolveInfo.activityInfo.applicationInfo
+                val label = packageManager.getApplicationLabel(info).toString()
+                val distance = StringUtils.customStringDistanceCleaned(
+                    query, StringUtils.cleanStringForDistance(label)
+                )
+                if (distance < bestDistance) {
+                    bestDistance = distance
+                    bestApplicationInfo = info
                 }
             }
             return if (bestDistance > 5) null else bestApplicationInfo

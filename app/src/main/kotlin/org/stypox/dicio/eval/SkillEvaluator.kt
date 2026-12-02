@@ -21,6 +21,8 @@ import org.stypox.dicio.di.SkillContextInternal
 import org.stypox.dicio.di.SttInputDeviceWrapper
 import org.stypox.dicio.io.graphical.ErrorSkillOutput
 import org.stypox.dicio.io.graphical.MissingPermissionsSkillOutput
+import org.stypox.dicio.util.checkPermissions
+import org.stypox.dicio.util.getNonGrantedSecurePermissions
 import org.stypox.dicio.io.input.InputEvent
 import org.stypox.dicio.ui.home.Interaction
 import org.stypox.dicio.ui.home.InteractionLog
@@ -151,7 +153,14 @@ class SkillEvaluatorImpl(
 
         try {
             val permissions = skillInfo.neededPermissions
-            if (permissions.isNotEmpty() && !permissionRequester(permissions)) {
+            val missing = permissions.filter { permission ->
+                when (permission) {
+                    is Permission.NormalPermission -> !checkPermissions(skillContext.android, permission.id)
+                    is Permission.SecurePermission ->
+                        getNonGrantedSecurePermissions(skillContext.android, listOf(permission)).isNotEmpty()
+                }
+            }
+            if (missing.isNotEmpty() && !withContext(Dispatchers.Main) { permissionRequester(missing) }) {
                 addInteractionFromPending(MissingPermissionsSkillOutput(skillInfo))
                 return
             }

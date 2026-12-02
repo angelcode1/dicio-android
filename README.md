@@ -46,7 +46,7 @@ Currently Dicio answers questions about:
 
 ## Speech to text
 
-This fork uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) with the English **Parakeet TDT-CTC 110M INT8** model for built-in offline speech recognition. It is optimized for short assistant commands rather than dictation. The model is about `126 MB` and is downloaded on first use instead of being bundled in the APK. [Silero VAD](https://github.com/snakers4/silero-vad) is used for speech endpointing before the final command is decoded.
+This fork uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) with the English **Parakeet TDT-CTC 110M INT8** model for built-in offline speech recognition. It is optimized for short assistant commands rather than dictation. The model is about `126 MB` and is downloaded on first use instead of being bundled in the APK. If the individual release assets are missing, Dicio retrieves the official sherpa-onnx model archive and Silero file and checks the same SHA-256 hashes. [Silero VAD](https://github.com/snakers4/silero-vad) is used for speech endpointing before the final command is decoded.
 
 The built-in Parakeet recognizer is English-only. Dicio's existing external Android speech-recognition input remains available when another recognizer or language is required.
 

@@ -2,7 +2,6 @@ package org.stypox.dicio.screenshot
 
 import android.Manifest
 import android.view.WindowInsets
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.click
@@ -241,7 +240,7 @@ class ScreenshotTakerTest {
                     question = "set a timer for two minutes thirty seconds",
                     answer = TimerOutput.Set(
                         milliseconds = 150000L,
-                        lastTickMillis = mutableLongStateOf(139000L),
+                        lastTickMillis = { 139000L },
                         name = null,
                     )
                 )
@@ -289,7 +288,8 @@ class ScreenshotTakerTest {
                     question = "call michael",
                     answer = ConfirmCallOutput(
                         "Michael Smith",
-                        "0123 456789"
+                        "0123 456789",
+                        checkNotNull(Sentences.UtilYesNo["en"]),
                     )
                 ),
                 QuestionAnswer(

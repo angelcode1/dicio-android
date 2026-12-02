@@ -29,7 +29,7 @@ object StringUtils {
         return RegexUtils.replaceAll(PUNCTUATION_PATTERN, string, "")
     }
 
-    private fun cleanStringForDistance(s: String): String {
+    internal fun cleanStringForDistance(s: String): String {
         return WORD_DELIMITERS_PATTERN.matcher(
             nfkdNormalizeWord(s.lowercase(Locale.getDefault()))
         ).replaceAll("")

@@ -153,6 +153,8 @@ suspend fun downloadBinaryFile(
     }
 }
 
+class DownloadHttpException(val code: Int, message: String) : IOException(message)
+
 fun OkHttpClient.getResponse(url: String): Response {
     val request = Request.Builder().url(url).build()
     val response = newCall(request).execute()
@@ -160,7 +162,7 @@ fun OkHttpClient.getResponse(url: String): Response {
         val code = response.code
         val message = response.message
         response.close()
-        throw IOException("HTTP $code $message while downloading $url")
+        throw DownloadHttpException(code, "HTTP $code $message while downloading $url")
     }
     return response
 }

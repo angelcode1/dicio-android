@@ -10,6 +10,8 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import javax.inject.Singleton
+import kotlinx.coroutines.CompletableDeferred
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,19 +39,24 @@ import org.stypox.dicio.settings.datastore.InputDevice.UNRECOGNIZED
 import org.stypox.dicio.settings.datastore.SttPlaySound
 import org.stypox.dicio.settings.datastore.UserSettings
 
+fun interface RecognitionControl {
+    /** Finish buffered speech, or discard this particular request on cancellation. */
+    fun end(cancel: Boolean)
+}
+
+class UnsupportedSpeechLanguage(language: String) : Exception(language)
+
 interface SttInputDeviceWrapper {
     val uiState: StateFlow<SttState?>
 
     fun tryLoad(thenStartListeningEventListener: ((InputEvent) -> Unit)?): Boolean
 
-    /**
-     * Starts recognition using [recordingContext] when the selected recognizer captures audio
-     * itself. RecognitionService uses this to propagate caller attribution on Android 12+.
-     */
-    fun tryLoadWithRecordingContext(
-        recordingContext: Context,
-        thenStartListeningEventListener: (InputEvent) -> Unit,
-    ): Boolean = tryLoad(thenStartListeningEventListener)
+    suspend fun awaitInitialized()
+    fun startServiceRecognition(
+        context: Context,
+        languageTag: String?,
+        listener: (InputEvent) -> Unit,
+    ): RecognitionControl?
 
     fun stopListening()
 
@@ -69,6 +76,7 @@ class SttInputDeviceWrapperImpl(
     private val deviceLock = Any()
     private val changeMutex = Mutex()
 
+    private val ready = CompletableDeferred<Unit>()
     private var initialized = false
     private var inputDeviceSetting: InputDevice = INPUT_DEVICE_NOTHING
     @Volatile
@@ -78,7 +86,6 @@ class SttInputDeviceWrapperImpl(
     // Calls may arrive during application startup before DataStore emits its first snapshot.
     private var pendingInitialLoad = false
     private var pendingInitialListener: ((InputEvent) -> Unit)? = null
-    private var pendingInitialRecordingContext: Context? = null
 
     private val _uiState: MutableStateFlow<SttState?> = MutableStateFlow(null)
     override val uiState: StateFlow<SttState?> = _uiState
@@ -105,45 +112,31 @@ class SttInputDeviceWrapperImpl(
                         PendingInitialLoad(
                             requested = pendingInitialLoad,
                             listener = pendingInitialListener,
-                            recordingContext = pendingInitialRecordingContext,
                         ).also {
                             pendingInitialLoad = false
                             pendingInitialListener = null
-                            pendingInitialRecordingContext = null
                         }
                     }
                     if (pending.requested) {
                         startPendingLoad(pending)
                     }
+                    ready.complete(Unit)
                 }
+        }.invokeOnCompletion { cause ->
+            if (cause != null) ready.completeExceptionally(cause)
         }
     }
 
     private suspend fun changeInputDeviceTo(setting: InputDevice) {
         changeMutex.withLock {
-            replaceInputDeviceLocked(setting, updateSetting = true)
-        }
-    }
-
-    /** Must be called while holding [changeMutex]. */
-    private suspend fun replaceInputDeviceLocked(setting: InputDevice, updateSetting: Boolean) {
-        val newSttInputDevice = buildInputDevice(setting)
-        val previous = synchronized(deviceLock) {
-            if (updateSetting) inputDeviceSetting = setting
-            sttInputDevice.also { sttInputDevice = newSttInputDevice }
-        }
-        restartUiStateJob(newSttInputDevice)
-        previous?.destroy()
-    }
-
-    private suspend fun reinitializeCurrentInputDevice() {
-        changeMutex.withLock {
-            val setting = synchronized(deviceLock) {
-                if (!initialized || sttInputDevice == null) null else inputDeviceSetting
-            } ?: return@withLock
-            // Read the current setting only after acquiring changeMutex, so a queued settings
-            // update cannot be overwritten by an earlier resource-release request.
-            replaceInputDeviceLocked(setting, updateSetting = false)
+            val previous = synchronized(deviceLock) { sttInputDevice.also { sttInputDevice = null } }
+            previous?.destroy()
+            val next = buildInputDevice(setting)
+            synchronized(deviceLock) {
+                inputDeviceSetting = setting
+                sttInputDevice = next
+            }
+            restartUiStateJob(next)
         }
     }
 
@@ -203,21 +196,6 @@ class SttInputDeviceWrapperImpl(
         eventListener(it)
     }
 
-    private fun queueIfInitializing(
-        listener: ((InputEvent) -> Unit)?,
-        recordingContext: Context?,
-    ): Boolean {
-        synchronized(deviceLock) {
-            if (initialized) return false
-            pendingInitialLoad = true
-            if (listener != null) {
-                pendingInitialListener = listener
-                pendingInitialRecordingContext = recordingContext
-            }
-            return true
-        }
-    }
-
     private fun startPendingLoad(pending: PendingInitialLoad) {
         val device = synchronized(deviceLock) { sttInputDevice }
         if (device == null) {
@@ -228,30 +206,49 @@ class SttInputDeviceWrapperImpl(
         }
 
         val wrappedListener = pending.listener?.let(::wrapEventListener)
-        if (device is ParakeetInputDevice && pending.recordingContext != null && wrappedListener != null) {
-            device.tryLoad(wrappedListener, pending.recordingContext)
-        } else {
-            device.tryLoad(wrappedListener)
+        if (!device.tryLoad(wrappedListener)) {
+            pending.listener?.invoke(InputEvent.Error(IllegalStateException("Speech input is busy")))
         }
     }
 
     override fun tryLoad(thenStartListeningEventListener: ((InputEvent) -> Unit)?): Boolean {
-        if (queueIfInitializing(thenStartListeningEventListener, null)) return true
-        val device = synchronized(deviceLock) { sttInputDevice } ?: return false
+        val device = synchronized(deviceLock) {
+            if (!initialized) {
+                if (thenStartListeningEventListener != null) {
+                    if (pendingInitialListener != null) return false
+                    pendingInitialListener = thenStartListeningEventListener
+                }
+                pendingInitialLoad = true
+                return true
+            }
+            sttInputDevice
+        } ?: return false
         return device.tryLoad(thenStartListeningEventListener?.let(::wrapEventListener))
     }
 
-    override fun tryLoadWithRecordingContext(
-        recordingContext: Context,
-        thenStartListeningEventListener: (InputEvent) -> Unit,
-    ): Boolean {
-        if (queueIfInitializing(thenStartListeningEventListener, recordingContext)) return true
-        val device = synchronized(deviceLock) { sttInputDevice } ?: return false
-        val listener = wrapEventListener(thenStartListeningEventListener)
-        return if (device is ParakeetInputDevice) {
-            device.tryLoad(listener, recordingContext)
-        } else {
-            device.tryLoad(listener)
+    override suspend fun awaitInitialized() = ready.await()
+
+    override fun startServiceRecognition(
+        context: Context,
+        languageTag: String?,
+        listener: (InputEvent) -> Unit,
+    ): RecognitionControl? {
+        val device = synchronized(deviceLock) { sttInputDevice } ?: return null
+        val wrapped = wrapEventListener(listener)
+        return when (device) {
+            is ParakeetInputDevice -> {
+                if (languageTag != null && Locale.forLanguageTag(languageTag).language != "en") {
+                    throw UnsupportedSpeechLanguage(languageTag)
+                }
+                if (!device.tryLoad(wrapped, context)) null
+                else RecognitionControl { cancel -> device.endRequest(wrapped, cancel) }
+            }
+            is ExternalPopupInputDevice -> {
+                if (!device.startListening(wrapped, languageTag)) null
+                // The external Activity controls its own endpoint; the service ignores late results.
+                else RecognitionControl { }
+            }
+            else -> null
         }
     }
 
@@ -264,13 +261,13 @@ class SttInputDeviceWrapperImpl(
     }
 
     override fun reinitializeToReleaseResources() {
-        scope.launch { reinitializeCurrentInputDevice() }
+        val device = synchronized(deviceLock) { sttInputDevice }
+        if (device is ParakeetInputDevice) scope.launch { device.releaseWhenIdle() }
     }
 
     private data class PendingInitialLoad(
         val requested: Boolean,
         val listener: ((InputEvent) -> Unit)?,
-        val recordingContext: Context?,
     )
 }
 

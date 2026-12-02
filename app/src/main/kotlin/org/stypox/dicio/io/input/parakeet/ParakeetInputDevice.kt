@@ -19,6 +19,8 @@ import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -27,10 +29,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import org.stypox.dicio.util.DownloadHttpException
+import org.stypox.dicio.util.getResponse
 import org.stypox.dicio.io.input.InputEvent
 import org.stypox.dicio.io.input.SttInputDevice
 import org.stypox.dicio.io.input.SttState
@@ -49,7 +57,6 @@ class ParakeetInputDevice(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Any()
     private val destroyed = AtomicBoolean(false)
-    private val finalDispatched = AtomicBoolean(false)
 
     private val modelDir = File(context.noBackupFilesDir, MODEL_DIR_NAME).apply { mkdirs() }
     private val modelFile = File(modelDir, MODEL_FILE_NAME)
@@ -58,26 +65,31 @@ class ParakeetInputDevice(
     private val modelDownload = FileToDownload(MODEL_URL, modelFile)
     private val tokensDownload = FileToDownload(TOKENS_URL, tokensFile)
     private val vadDownload = FileToDownload(VAD_URL, vadFile)
-    private val filesToDownload = listOf(modelDownload, tokensDownload, vadDownload)
+    private val modelFiles = mapOf(
+        modelDownload to MODEL_SHA256, tokensDownload to TOKENS_SHA256, vadDownload to VAD_SHA256,
+    )
 
     init {
-        migrateLegacyExtractedFiles()
         cleanupLegacyArchiveArtifacts()
     }
 
     private val _uiState = MutableStateFlow<SttState>(
-        if (modelFilesReady()) SttState.NotLoaded else SttState.NotDownloaded
+        if (modelFiles.all { (file, hash) -> isVerified(file, hash) }) SttState.NotLoaded else SttState.NotDownloaded
     )
     override val uiState: StateFlow<SttState> = _uiState
 
     private var operationsJob: Job? = null
     private var listeningJob: Job? = null
-    private var pendingListener: ((InputEvent) -> Unit)? = null
-    private var pendingRecordingContext: Context? = null
-    private var activeListener: ((InputEvent) -> Unit)? = null
+    private class Request(val listener: (InputEvent) -> Unit, val context: Context) {
+        @Volatile var finish = false
+        @Volatile var cancelled = false
+    }
+
+    private var request: Request? = null
     private var recognizer: OfflineRecognizer? = null
     private var vad: Vad? = null
     private var audioRecord: AudioRecord? = null
+    private var recordingRequest: Request? = null
 
     override fun tryLoad(thenStartListeningEventListener: ((InputEvent) -> Unit)?): Boolean {
         return tryLoad(thenStartListeningEventListener, context)
@@ -86,168 +98,154 @@ class ParakeetInputDevice(
     fun tryLoad(
         thenStartListeningEventListener: ((InputEvent) -> Unit)?,
         recordingContext: Context,
-    ): Boolean {
+    ): Boolean = synchronized(lock) {
         if (destroyed.get()) return false
-        when (_uiState.value) {
-            SttState.NotDownloaded,
-            is SttState.ErrorDownloading ->
-                downloadAndLoad(thenStartListeningEventListener, recordingContext)
-
-            is SttState.Downloading,
-            is SttState.Loading -> if (thenStartListeningEventListener != null) {
-                synchronized(lock) {
-                    pendingListener = thenStartListeningEventListener
-                    pendingRecordingContext = recordingContext
-                }
-            }
-
-            SttState.NotLoaded,
-            is SttState.ErrorLoading -> load(thenStartListeningEventListener, recordingContext)
-
-            SttState.Loaded -> if (thenStartListeningEventListener != null) {
-                startListening(thenStartListeningEventListener, recordingContext)
-            }
-
-            SttState.Listening -> return thenStartListeningEventListener == null
-            else -> return false
+        if (thenStartListeningEventListener != null) {
+            if (request != null) return false
+            request = Request(thenStartListeningEventListener, recordingContext)
         }
-        return true
+        if (recognizer != null) {
+            startPendingCaptureLocked()
+        } else if (operationsJob == null) {
+            operationsJob = scope.launch(Dispatchers.IO) { prepareModels() }
+        }
+        true
     }
 
     override fun onClick(eventListener: (InputEvent) -> Unit) {
-        if (destroyed.get()) return
-        when (_uiState.value) {
-            SttState.NotDownloaded,
-            is SttState.ErrorDownloading -> downloadAndLoad(eventListener, context)
+        val current = synchronized(lock) { request }
+        if (current == null) tryLoad(eventListener)
+        else endRequest(current.listener, cancel = false)
+    }
 
-            SttState.NotLoaded,
-            is SttState.ErrorLoading -> load(eventListener, context)
+    private fun verificationFile(file: FileToDownload) =
+        File(modelDir, file.file.name + ".verified")
 
-            is SttState.Downloading,
-            is SttState.Loading -> synchronized(lock) {
-                if (pendingListener == null) {
-                    pendingListener = eventListener
-                    pendingRecordingContext = context
-                } else {
-                    pendingListener = null
-                    pendingRecordingContext = null
+    private fun verificationKey(file: FileToDownload, hash: String) =
+        "${file.url} $hash ${file.file.length()}"
+
+    private fun isVerified(file: FileToDownload, hash: String): Boolean = try {
+        !file.needsToBeDownloaded() && verificationFile(file).readText() == verificationKey(file, hash)
+    } catch (_: IOException) {
+        false
+    }
+
+    private suspend fun prepareModels() {
+        var preparingFiles = true
+        try {
+            for ((file, hash) in modelFiles) {
+                if (isVerified(file, hash)) continue
+                Files.deleteIfExists(verificationFile(file).toPath())
+                _uiState.value = SttState.Downloading(Progress.UNKNOWN)
+                // Reuse legacy files only after checking their bytes against the current digest.
+                if (!file.file.isFile || sha256(file.file) != hash) {
+                    Files.deleteIfExists(file.lastDownloadedUrlFile.toPath())
+                    fetchModelFile(file)
+                    if (isVerified(file, hash)) continue
+                    if (sha256(file.file) != hash) {
+                        Files.deleteIfExists(file.file.toPath())
+                        throw IOException("Checksum mismatch for ${file.file.name}")
+                    }
                 }
+                markVerified(file, hash)
             }
-
-            SttState.Loaded -> startListening(eventListener, context)
-            SttState.Listening -> stopListening()
-            else -> Unit
+            preparingFiles = false
+            synchronized(lock) {
+                if (destroyed.get()) return
+                _uiState.value = SttState.Loading(request != null)
+            }
+            loadModels()
+        } catch (error: Throwable) {
+            val failed = synchronized(lock) {
+                if (destroyed.get()) return
+                operationsJob = null
+                if (!preparingFiles) modelFiles.keys.forEach { verificationFile(it).delete() }
+                _uiState.value = if (preparingFiles) SttState.ErrorDownloading(error)
+                    else SttState.ErrorLoading(error)
+                request.also { request = null }
+            }
+            Log.e(TAG, "Could not prepare offline recognizer", error)
+            failed?.listener?.invoke(InputEvent.Error(error))
         }
     }
 
-    private fun downloadAndLoad(
-        thenStartListeningEventListener: ((InputEvent) -> Unit)?,
-        recordingContext: Context,
-    ) {
-        synchronized(lock) {
-            if (destroyed.get() || operationsJob?.isActive == true) return
-            pendingListener = thenStartListeningEventListener
-            pendingRecordingContext = if (thenStartListeningEventListener != null) recordingContext else null
-            invalidateBadDownloadMarkers()
-            _uiState.value = SttState.Downloading(Progress.UNKNOWN)
+    private fun markVerified(file: FileToDownload, hash: String) {
+        file.lastDownloadedUrlFile.writeText(file.url)
+        verificationFile(file).writeText(verificationKey(file, hash))
+    }
 
-            operationsJob = scope.launch(Dispatchers.IO) {
-                try {
-                    downloadBinaryFilesWithPartial(
-                        urlsFiles = filesToDownload,
-                        httpClient = okHttpClient,
-                        cacheDir = context.cacheDir,
-                    ) { progress ->
-                        if (!destroyed.get()) _uiState.value = SttState.Downloading(progress)
-                    }
-
-                    verifyDownloadedFile(modelDownload, MODEL_SHA256)
-                    verifyDownloadedFile(tokensDownload, TOKENS_SHA256)
-                    verifyDownloadedFile(vadDownload, VAD_SHA256)
-
-                    if (!modelFilesReady()) {
-                        throw IOException("Downloaded Parakeet model files failed validation")
-                    }
-                } catch (throwable: Throwable) {
-                    if (!destroyed.get()) {
-                        Log.e(TAG, "Failed to prepare Parakeet model", throwable)
-                        synchronized(lock) {
-                            pendingListener = null
-                            pendingRecordingContext = null
-                        }
-                        _uiState.value = SttState.ErrorDownloading(throwable)
-                    }
-                    return@launch
-                }
-
-                if (destroyed.get()) return@launch
-                _uiState.value = SttState.NotLoaded
-                try {
-                    loadModelsAndMaybeStart()
-                } catch (throwable: Throwable) {
-                    if (!destroyed.get()) {
-                        Log.e(TAG, "Failed to load Parakeet model", throwable)
-                        releaseModels()
-                        synchronized(lock) {
-                            pendingListener = null
-                            pendingRecordingContext = null
-                        }
-                        _uiState.value = SttState.ErrorLoading(throwable)
-                    }
-                }
+    private suspend fun fetchModelFile(file: FileToDownload) {
+        val progress: (Progress) -> Unit = { _uiState.value = SttState.Downloading(it) }
+        try {
+            downloadBinaryFilesWithPartial(listOf(file), okHttpClient, context.cacheDir, progress)
+        } catch (error: DownloadHttpException) {
+            if (error.code != 404 && error.code != 410) throw error
+            if (file == vadDownload) {
+                val official = FileToDownload("$OFFICIAL_RELEASE/silero_vad.onnx", vadFile)
+                downloadBinaryFilesWithPartial(listOf(official), okHttpClient, context.cacheDir, progress)
+            } else {
+                restoreOfficialArchive()
             }
         }
     }
 
-    private fun verifyDownloadedFile(download: FileToDownload, expectedSha256: String) {
+    private suspend fun restoreOfficialArchive() {
+        val archive = "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2"
+        val needed = listOf(modelDownload, tokensDownload)
+            .filterNot { isVerified(it, modelFiles.getValue(it)) }
+            .associateBy { it.file.name }.toMutableMap()
+        okHttpClient.getResponse("$OFFICIAL_RELEASE/$archive").use { response ->
+            val body = checkNotNull(response.body)
+            BZip2CompressorInputStream(body.byteStream().buffered()).use { compressed ->
+                TarArchiveInputStream(compressed).use { tar ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (needed.isNotEmpty()) {
+                        val entry = tar.nextEntry ?: break
+                        val target = needed[entry.name.substringAfterLast('/')] ?: continue
+                        if (!entry.isFile) continue
+                        val hash = modelFiles.getValue(target)
+                        val stage = File.createTempFile(target.file.name, ".part", context.cacheDir)
+                        try {
+                            stage.outputStream().use { output ->
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val count = tar.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                    _uiState.value = SttState.Downloading(Progress(
+                                        0, 1, compressed.compressedCount, body.contentLength().coerceAtLeast(0)
+                                    ))
+                                }
+                            }
+                            if (sha256(stage) != hash) throw IOException("Checksum mismatch for ${target.file.name}")
+                            Files.deleteIfExists(verificationFile(target).toPath())
+                            Files.move(stage.toPath(), target.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            markVerified(target, hash)
+                            needed.remove(target.file.name)
+                        } finally {
+                            stage.delete()
+                        }
+                    }
+                }
+            }
+        }
+        if (needed.isNotEmpty()) throw IOException("Missing model files in official release: ${needed.keys}")
+    }
+
+    private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        download.file.inputStream().buffered().use { input ->
+        file.inputStream().use { input ->
             val buffer = ByteArray(HASH_BUFFER_BYTES)
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
-                if (read > 0) digest.update(buffer, 0, read)
+                digest.update(buffer, 0, read)
             }
         }
-        val actual = digest.digest().joinToString("") { "%02x".format(it) }
-        if (!actual.equals(expectedSha256, ignoreCase = true)) {
-            download.file.delete()
-            download.lastDownloadedUrlFile.delete()
-            throw IOException("Checksum mismatch for ${download.file.name}")
-        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun load(
-        thenStartListeningEventListener: ((InputEvent) -> Unit)?,
-        recordingContext: Context,
-    ) {
-        synchronized(lock) {
-            if (destroyed.get() || operationsJob?.isActive == true) return
-            pendingListener = thenStartListeningEventListener
-            pendingRecordingContext = if (thenStartListeningEventListener != null) recordingContext else null
-            _uiState.value = SttState.Loading(thenStartListeningEventListener != null)
-            operationsJob = scope.launch(Dispatchers.IO) {
-                try {
-                    loadModelsAndMaybeStart()
-                } catch (throwable: Throwable) {
-                    if (!destroyed.get()) {
-                        Log.e(TAG, "Failed to load Parakeet model", throwable)
-                        releaseModels()
-                        synchronized(lock) {
-                            pendingListener = null
-                            pendingRecordingContext = null
-                        }
-                        _uiState.value = SttState.ErrorLoading(throwable)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun loadModelsAndMaybeStart() {
-        if (destroyed.get()) return
-        _uiState.value = SttState.Loading(synchronized(lock) { pendingListener != null })
-
+    private fun loadModels() {
         val newRecognizer = OfflineRecognizer(
             config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = FEATURE_DIM),
@@ -280,65 +278,92 @@ class ParakeetInputDevice(
             throw throwable
         }
 
-        val committed = synchronized(lock) {
-            if (destroyed.get()) {
-                false
-            } else {
+        synchronized(lock) {
+            if (!destroyed.get()) {
                 recognizer = newRecognizer
                 vad = newVad
-                true
-            }
-        }
-        if (!committed) {
-            newVad.release()
-            newRecognizer.release()
-            return
-        }
-        if (destroyed.get()) return
-
-        _uiState.value = SttState.Loaded
-        val pending = synchronized(lock) {
-            val listener = pendingListener
-            val recordingContext = pendingRecordingContext ?: context
-            pendingListener = null
-            pendingRecordingContext = null
-            Pair(listener, recordingContext)
-        }
-        pending.first?.let { startListening(it, pending.second) }
-    }
-
-    private fun startListening(eventListener: (InputEvent) -> Unit, recordingContext: Context) {
-        if (destroyed.get()) return
-        if (recordingContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            eventListener(InputEvent.Error(SecurityException("Microphone permission is not granted")))
-            return
-        }
-
-        synchronized(lock) {
-            if (destroyed.get() || recognizer == null || vad == null || listeningJob?.isActive == true) {
+                operationsJob = null
+                _uiState.value = SttState.Loaded
+                startPendingCaptureLocked()
                 return
             }
-            activeListener = eventListener
-            finalDispatched.set(false)
-            vad?.reset()
-            listeningJob = scope.launch(Dispatchers.IO) {
+        }
+        newVad.release()
+        newRecognizer.release()
+    }
+
+    /** Only the capture job calls native VAD and recognizer methods for a session. */
+    private fun startPendingCaptureLocked() {
+        val current = request ?: return
+        val detector = vad ?: return
+        val model = recognizer ?: return
+        if (listeningJob != null || destroyed.get()) return
+        listeningJob = scope.launch(Dispatchers.IO) {
+            val result = try {
+                detector.reset()
+                val samples = capture(current, detector)
+                if (samples == null || current.cancelled) InputEvent.None else decode(model, samples)
+            } catch (error: Throwable) {
+                InputEvent.Error(error)
+            }
+            val deliver = synchronized(lock) {
+                listeningJob = null
+                val owned = request === current && !destroyed.get()
+                if (owned) request = null
+                if (!destroyed.get()) {
+                    _uiState.value = SttState.Loaded
+                    startPendingCaptureLocked()
+                }
+                owned
+            }
+            if (deliver) current.listener(result)
+        }
+    }
+
+    private fun capture(current: Request, detector: Vad): FloatArray? {
+        if (current.cancelled || current.finish) return null
+        val recorder = createAudioRecord(current.context)
+        try {
+            synchronized(lock) {
+                if (current.cancelled || current.finish || destroyed.get()) return null
+                recorder.startRecording()
+                audioRecord = recorder
+                recordingRequest = current
+                _uiState.value = SttState.Listening
+            }
+            val buffer = ShortArray(AUDIO_CHUNK_SAMPLES)
+            val samples = FloatArray(buffer.size)
+            val startedAt = SystemClock.elapsedRealtime()
+            var heardSpeech = false
+            while (!current.cancelled && !current.finish) {
+                val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                if (read < 0 && (current.cancelled || current.finish)) break
+                if (read < 0) throw IOException("AudioRecord.read failed with code $read")
+                if (read > 0) {
+                    for (i in 0 until read) samples[i] = buffer[i] / 32768.0f
+                    detector.acceptWaveform(if (read == samples.size) samples else samples.copyOf(read))
+                    heardSpeech = heardSpeech || detector.isSpeechDetected()
+                    if (!detector.empty()) break
+                }
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                if (!heardSpeech && elapsed >= NO_SPEECH_TIMEOUT_MS) return null
+                if (elapsed >= MAX_LISTENING_MS) break
+            }
+            if (current.cancelled) return null
+            if (detector.empty()) detector.flush()
+            if (detector.empty()) return null
+            // front() returns a Kotlin-owned copy. Consume it before any reset or callback.
+            val segment = detector.front().samples
+            detector.pop()
+            return segment
+        } finally {
+            synchronized(lock) {
+                audioRecord = null
+                recordingRequest = null
                 try {
-                    val recorder = createAudioRecord(recordingContext)
-                    synchronized(lock) {
-                        if (destroyed.get() || activeListener !== eventListener) {
-                            recorder.release()
-                            return@launch
-                        }
-                        audioRecord = recorder
-                    }
-                    recorder.startRecording()
-                    if (!destroyed.get()) _uiState.value = SttState.Listening
-                    recordUntilEndpoint(recorder)
-                } catch (throwable: Throwable) {
-                    if (!finalDispatched.get() && !destroyed.get()) {
-                        Log.e(TAG, "Parakeet recognition failed", throwable)
-                        finishListening(InputEvent.Error(throwable))
-                    }
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+                } finally {
+                    recorder.release()
                 }
             }
         }
@@ -372,49 +397,7 @@ class ParakeetInputDevice(
         return builder.build()
     }
 
-    private fun recordUntilEndpoint(recorder: AudioRecord) {
-        val localVad = synchronized(lock) { vad } ?: return
-        val buffer = ShortArray(AUDIO_CHUNK_SAMPLES)
-        val startedAt = SystemClock.elapsedRealtime()
-        var heardSpeech = false
-
-        while (!destroyed.get() && !finalDispatched.get() && listeningJob?.isActive == true) {
-            val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-            if (read < 0) throw IOException("AudioRecord.read failed with code $read")
-            if (read == 0) continue
-
-            val samples = FloatArray(read) { buffer[it] / 32768.0f }
-            localVad.acceptWaveform(samples)
-            heardSpeech = heardSpeech || localVad.isSpeechDetected()
-
-            if (!localVad.empty()) {
-                decodeAndFinish(localVad.front().samples)
-                localVad.pop()
-                return
-            }
-
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
-            if (!heardSpeech && elapsed >= NO_SPEECH_TIMEOUT_MS) {
-                finishListening(InputEvent.None)
-                return
-            }
-            if (elapsed >= MAX_LISTENING_MS) {
-                localVad.flush()
-                if (!localVad.empty()) {
-                    decodeAndFinish(localVad.front().samples)
-                    localVad.pop()
-                } else {
-                    finishListening(InputEvent.None)
-                }
-                return
-            }
-        }
-    }
-
-    private fun decodeAndFinish(samples: FloatArray) {
-        stopAndReleaseAudioRecord()
-        val localRecognizer = synchronized(lock) { recognizer }
-            ?: return finishListening(InputEvent.None)
+    private fun decode(localRecognizer: OfflineRecognizer, samples: FloatArray): InputEvent {
         val stream = localRecognizer.createStream()
         val text = try {
             stream.acceptWaveform(samples, SAMPLE_RATE)
@@ -424,77 +407,48 @@ class ParakeetInputDevice(
             stream.release()
         }
 
-        if (text.isBlank()) {
-            finishListening(InputEvent.None)
-        } else {
-            finishListening(InputEvent.Final(listOf(text to 1.0f)))
-        }
+        return if (text.isBlank()) InputEvent.None else InputEvent.Final(listOf(text to 1.0f))
     }
 
-    private fun finishListening(event: InputEvent) {
-        if (!finalDispatched.compareAndSet(false, true)) return
-        stopAndReleaseAudioRecord()
-        if (!destroyed.get()) {
-            synchronized(lock) {
-                if (!destroyed.get()) vad?.reset()
-            }
+    fun releaseWhenIdle() {
+        val resources = synchronized(lock) {
+            if (destroyed.get() || recognizer == null || request != null ||
+                listeningJob != null || operationsJob != null) return
+            val loaded = vad to recognizer
+            vad = null
+            recognizer = null
+            _uiState.value = SttState.NotLoaded
+            loaded
         }
-        val listener = synchronized(lock) {
-            activeListener.also { activeListener = null }
-        }
-        if (!destroyed.get()) _uiState.value = SttState.Loaded
-        listener?.invoke(event)
+        resources.first?.release()
+        resources.second?.release()
     }
 
     override fun stopListening() {
-        if (destroyed.get() || _uiState.value != SttState.Listening) return
-        synchronized(lock) { listeningJob }?.cancel()
-        finishListening(InputEvent.None)
+        val current = synchronized(lock) { request } ?: return
+        endRequest(current.listener, cancel = false)
     }
 
-    private fun stopAndReleaseAudioRecord() {
-        val recorder = synchronized(lock) {
-            audioRecord.also { audioRecord = null }
-        } ?: return
+    fun endRequest(owner: (InputEvent) -> Unit, cancel: Boolean) {
+        val pending = synchronized(lock) {
+            val current = request ?: return
+            if (current.listener !== owner) return
+            if (cancel) current.cancelled = true else current.finish = true
+            if (recordingRequest === current) interruptReadLocked()
+            if (cancel || listeningJob == null) {
+                request = null
+                current
+            } else null
+        }
+        if (!cancel) pending?.listener?.invoke(InputEvent.None)
+    }
+
+    private fun interruptReadLocked() {
+        // Unblock read(). Only the recording worker releases the handle.
         try {
-            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+            audioRecord?.stop()
         } catch (_: IllegalStateException) {
-            // Cancellation can race with endpointing.
-        }
-        recorder.release()
-    }
-
-    private fun modelFilesReady(): Boolean {
-        return modelFile.length() >= MIN_MODEL_BYTES &&
-            tokensFile.length() >= MIN_TOKENS_BYTES &&
-            vadFile.length() >= MIN_VAD_BYTES &&
-            filesToDownload.none(FileToDownload::needsToBeDownloaded)
-    }
-
-    private fun invalidateBadDownloadMarkers() {
-        invalidateIfBad(modelDownload, MIN_MODEL_BYTES)
-        invalidateIfBad(tokensDownload, MIN_TOKENS_BYTES)
-        invalidateIfBad(vadDownload, MIN_VAD_BYTES)
-    }
-
-    private fun invalidateIfBad(download: FileToDownload, minimumBytes: Long) {
-        if (download.file.length() < minimumBytes) {
-            download.file.delete()
-            download.lastDownloadedUrlFile.delete()
-        }
-    }
-
-    private fun migrateLegacyExtractedFiles() {
-        // The previous build only renamed these files into their final names after a complete
-        // successful archive extraction. Reuse them instead of downloading 126 MB again.
-        if (modelFile.length() >= MIN_MODEL_BYTES) {
-            modelDownload.lastDownloadedUrlFile.writeText(MODEL_URL)
-        }
-        if (tokensFile.length() >= MIN_TOKENS_BYTES) {
-            tokensDownload.lastDownloadedUrlFile.writeText(TOKENS_URL)
-        }
-        if (vadFile.length() >= MIN_VAD_BYTES) {
-            vadDownload.lastDownloadedUrlFile.writeText(VAD_URL)
+            // The recorder can already be stopped.
         }
     }
 
@@ -515,18 +469,15 @@ class ParakeetInputDevice(
 
     override suspend fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
-        synchronized(lock) {
-            pendingListener = null
-            pendingRecordingContext = null
-            activeListener = null
+        val interrupted = synchronized(lock) {
+            request.also {
+                it?.cancelled = true
+                request = null
+                interruptReadLocked()
+            }
         }
-        finalDispatched.set(true)
-
-        val listening = synchronized(lock) { listeningJob }
-        listening?.cancel()
-        // Stop the blocking AudioRecord read before waiting for the listening coroutine to exit.
-        stopAndReleaseAudioRecord()
-        listening?.join()
+        interrupted?.listener?.invoke(InputEvent.Error(IOException("Speech input device was replaced")))
+        synchronized(lock) { listeningJob }?.join()
 
         val operation = synchronized(lock) { operationsJob }
         operation?.cancelAndJoin()
@@ -543,6 +494,8 @@ class ParakeetInputDevice(
         private const val VAD_FILE_NAME = "silero_vad.onnx"
         private const val LEGACY_ARCHIVE_FILE_NAME = "parakeet-110m-int8.tar.bz2"
 
+        private const val OFFICIAL_RELEASE =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
         private const val MODEL_RELEASE_BASE =
             "https://github.com/angelcode1/dicio-android/releases/download/parakeet-110m-int8-v1"
         private const val MODEL_URL = "$MODEL_RELEASE_BASE/model.int8.onnx"
@@ -568,10 +521,6 @@ class ParakeetInputDevice(
         private const val NO_SPEECH_TIMEOUT_MS = 6000L
         private const val MAX_LISTENING_MS = 12000L
         private const val HASH_BUFFER_BYTES = 1024 * 1024
-
-        private const val MIN_MODEL_BYTES = 100_000_000L
-        private const val MIN_TOKENS_BYTES = 1_000L
-        private const val MIN_VAD_BYTES = 100_000L
 
         private val TAG = ParakeetInputDevice::class.simpleName
     }

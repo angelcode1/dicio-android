@@ -32,6 +32,8 @@ fun ensureGitRepoDownloaded(repo: String, commit: String, directory: File) {
                 .call()
         }
 
+        // The CLDR revision is pinned. A populated checkout also works offline.
+        if (git.repository.resolve("HEAD")?.name == commit) return
         git.fetch()
             .setRemote("origin")
             // if this doesn't compile, then Gradle is messing with the jgit version used at

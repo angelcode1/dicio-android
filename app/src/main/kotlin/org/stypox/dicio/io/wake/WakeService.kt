@@ -38,6 +38,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.stypox.dicio.MainActivity
 import org.stypox.dicio.MainActivity.Companion.ACTION_WAKE_WORD
 import org.stypox.dicio.R
@@ -104,18 +105,17 @@ class WakeService : Service() {
             return START_NOT_STICKY
         }
 
-        when (wakeDevice.state.value) {
-            WakeState.NotLoaded,
-            WakeState.Loading,
-            WakeState.Loaded -> Unit
-            else -> {
-                stopWithMessage("Could not start WakeService: wake word device not ready")
-                return START_NOT_STICKY
-            }
-        }
-
         audioScope.launch {
             try {
+                withTimeout(8_000L) { wakeDevice.awaitInitialized() }
+                if (!listening.get()) return@launch
+                when (wakeDevice.state.value) {
+                    WakeState.NotLoaded, WakeState.Loading, WakeState.Loaded -> Unit
+                    else -> {
+                        stopWithMessage("Could not start WakeService: wake word device not ready")
+                        return@launch
+                    }
+                }
                 listenForWakeWord()
                 stopWithMessage()
             } catch (throwable: Throwable) {

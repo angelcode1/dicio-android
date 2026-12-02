@@ -13,9 +13,10 @@ class OwwModel(
     private val embInterpreter: Interpreter
     private val wakeInterpreter: Interpreter
 
-    // All inference buffers are reused. This path runs continuously (about every 72 ms), so even
+    // All inference buffers are reused. This path runs continuously (every 80 ms), so even
     // small per-frame object graphs create significant GC/battery pressure over time.
-    private val melInput = arrayOf(FloatArray(0))
+    private val audioWindow = WakeAudioWindow()
+    private val melInput = arrayOf(audioWindow.samples)
     private val melOutput = Array(MEL_OUTPUT_COUNT) { FloatArray(MEL_FEATURE_SIZE) }
     private val melOutputTensor = arrayOf(arrayOf(melOutput))
 
@@ -35,7 +36,7 @@ class OwwModel(
     private var isClosed = false
 
     init {
-        melInterpreter = loadModel(melSpectrogramPath, intArrayOf(1, MEL_INPUT_COUNT))
+        melInterpreter = loadModel(melSpectrogramPath, intArrayOf(1, audioWindow.samples.size))
 
         try {
             embInterpreter = loadModel(embeddingPath)
@@ -53,16 +54,10 @@ class OwwModel(
         }
     }
 
-    fun processFrame(audio: FloatArray): Float {
+    fun processFrame(audio: ShortArray): Float {
         synchronized(this) {
             if (isClosed) return 0.0f
-            if (audio.size != MEL_INPUT_COUNT) {
-                throw IllegalArgumentException(
-                    "OwwModel can only process audio frames of $MEL_INPUT_COUNT samples"
-                )
-            }
-
-            melInput[0] = audio
+            audioWindow.append(audio)
             melInterpreter.run(melInput, melOutputTensor)
 
             // Shift the rolling mel window in place, then append normalized new rows. Copying
@@ -127,9 +122,7 @@ class OwwModel(
     }
 
     companion object {
-        // mel model shape is [1,x] -> [1,1,floor((x-512)/160)+1,32]
-        const val MEL_INPUT_COUNT = 512 + 160 * 4 // chosen by us, 1152 samples @ 16kHz = 72ms
-        const val MEL_OUTPUT_COUNT = (MEL_INPUT_COUNT - 512) / 160 + 1 // formula obtained empirically
+        private const val MEL_OUTPUT_COUNT = 8
         const val MEL_FEATURE_SIZE = 32 // also the size of features received by the emb model
 
         // emb model shape is [1,76,32,1] -> [1,1,1,96]

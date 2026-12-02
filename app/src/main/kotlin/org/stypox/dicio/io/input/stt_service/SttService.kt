@@ -12,13 +12,18 @@ import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.annotation.RequiresApi
 import dagger.hilt.android.AndroidEntryPoint
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import javax.inject.Inject
-import org.stypox.dicio.di.LocaleManager
+import org.stypox.dicio.di.RecognitionControl
+import org.stypox.dicio.di.UnsupportedSpeechLanguage
 import org.stypox.dicio.di.SttInputDeviceWrapper
 import org.stypox.dicio.io.input.InputEvent
-import org.stypox.dicio.io.input.SttState
 
 @AndroidEntryPoint
 class SttService : RecognitionService() {
@@ -26,111 +31,88 @@ class SttService : RecognitionService() {
     @Inject
     lateinit var sttInputDevice: SttInputDeviceWrapper
 
-    @Inject
-    lateinit var localeManager: LocaleManager
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val handler = Handler(Looper.getMainLooper())
 
-    private val sessionActive = AtomicBoolean(false)
+    // Android dispatches RecognitionService commands on the main looper. Marshal backend events
+    // there too, so a cancelled session can never deliver a result to its successor.
+    private class Session(val callback: Callback) {
+        var control: RecognitionControl? = null
+        var speechStarted = false
+    }
+    private var active: Session? = null
 
     override fun onStartListening(recognizerIntent: Intent, listener: Callback) {
-        if (!sessionActive.compareAndSet(false, true)) {
+        if (active != null) {
             logRemoteExceptions { listener.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) }
             return
         }
-
-        val wantedLanguageExtra = recognizerIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE)
-        if (wantedLanguageExtra != null && wantedLanguageExtra != "und") {
-            val appLanguage = localeManager.locale.value.language
-            val wantedLanguage = Locale.forLanguageTag(wantedLanguageExtra).language
-            if (appLanguage != wantedLanguage) {
-                sessionActive.set(false)
-                Log.e(TAG, "Unsupported language: app=$appLanguage wanted=$wantedLanguageExtra")
-                logRemoteExceptions { listener.error(ERROR_LANGUAGE_UNAVAILABLE) }
-                return
+        val session = Session(listener)
+        active = session
+        val language = recognizerIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE)
+            ?.takeUnless { it.isBlank() || it == "und" }
+        scope.launch {
+            try {
+                sttInputDevice.awaitInitialized()
+                if (active !== session) return@launch
+                val context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    createCallerAttributionContext(listener)
+                } else this@SttService
+                session.control = sttInputDevice.startServiceRecognition(context, language) { event ->
+                    handler.post { deliver(session, event) }
+                }
+                if (session.control == null) {
+                    fail(session, if (sttInputDevice.uiState.value == null) ERROR_LANGUAGE_UNAVAILABLE
+                        else SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
+                }
+            } catch (_: UnsupportedSpeechLanguage) {
+                fail(session, ERROR_LANGUAGE_UNAVAILABLE)
+            } catch (error: Exception) {
+                if (active === session) {
+                    Log.e(TAG, "Could not start recognition", error)
+                    fail(session, SpeechRecognizer.ERROR_SERVER)
+                }
             }
         }
+    }
 
-        if (sttInputDevice.uiState.value.let {
-                it == SttState.Listening || it == SttState.WaitingForResult
-            }) {
-            sessionActive.set(false)
-            logRemoteExceptions { listener.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) }
+    private fun fail(session: Session, error: Int) {
+        if (active !== session) return
+        active = null
+        logRemoteExceptions { session.callback.error(error) }
+    }
+
+    private fun deliver(session: Session, event: InputEvent) {
+        if (active !== session) return
+        val callback = session.callback
+        if (event is InputEvent.Final || event is InputEvent.Partial) {
+            if (!session.speechStarted) {
+                session.speechStarted = true
+                logRemoteExceptions { callback.beginningOfSpeech() }
+            }
+        }
+        if (event is InputEvent.Partial) {
+            val result = Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(event.utterance))
+            }
+            logRemoteExceptions { callback.partialResults(result) }
             return
         }
-
-        var speechStarted = false
-        val eventListener: (InputEvent) -> Unit = { inputEvent ->
-            when (inputEvent) {
-                is InputEvent.Error -> {
-                    if (speechStarted) logRemoteExceptions { listener.endOfSpeech() }
-                    sessionActive.set(false)
-                    logRemoteExceptions { listener.error(SpeechRecognizer.ERROR_SERVER) }
+        if (session.speechStarted) logRemoteExceptions { callback.endOfSpeech() }
+        when (event) {
+            is InputEvent.Final -> {
+                active = null
+                val result = Bundle().apply {
+                    putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION,
+                        ArrayList(event.utterances.map { it.first }))
+                    putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES,
+                        event.utterances.map { it.second }.toFloatArray())
                 }
-
-                is InputEvent.Final -> {
-                    if (!speechStarted) {
-                        logRemoteExceptions { listener.beginningOfSpeech() }
-                        speechStarted = true
-                    }
-                    logRemoteExceptions { listener.endOfSpeech() }
-
-                    val results = Bundle().apply {
-                        putStringArrayList(
-                            SpeechRecognizer.RESULTS_RECOGNITION,
-                            ArrayList(inputEvent.utterances.map { it.first })
-                        )
-                        putFloatArray(
-                            SpeechRecognizer.CONFIDENCE_SCORES,
-                            inputEvent.utterances.map { it.second }.toFloatArray()
-                        )
-                    }
-                    sessionActive.set(false)
-                    logRemoteExceptions { listener.results(results) }
-                }
-
-                InputEvent.None -> {
-                    if (speechStarted) logRemoteExceptions { listener.endOfSpeech() }
-                    sessionActive.set(false)
-                    logRemoteExceptions { listener.error(SpeechRecognizer.ERROR_SPEECH_TIMEOUT) }
-                }
-
-                is InputEvent.Partial -> {
-                    if (!speechStarted) {
-                        logRemoteExceptions { listener.beginningOfSpeech() }
-                        speechStarted = true
-                    }
-
-                    val partResult = Bundle().apply {
-                        putStringArrayList(
-                            SpeechRecognizer.RESULTS_RECOGNITION,
-                            arrayListOf(inputEvent.utterance)
-                        )
-                    }
-                    logRemoteExceptions { listener.partialResults(partResult) }
-                }
+                logRemoteExceptions { callback.results(result) }
             }
-        }
-
-        val recordingContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            createCallerAttributionContext(listener)
-        } else {
-            this
-        }
-        val willStartListening = sttInputDevice.tryLoadWithRecordingContext(
-            recordingContext,
-            eventListener,
-        )
-
-        if (!willStartListening) {
-            sessionActive.set(false)
-            val error = if (sttInputDevice.uiState.value.let {
-                    it == SttState.Listening || it == SttState.WaitingForResult
-                }) {
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-            } else {
-                ERROR_LANGUAGE_UNAVAILABLE
-            }
-            Log.w(TAG, "Could not start STT recognizer, error=$error")
-            logRemoteExceptions { listener.error(error) }
+            InputEvent.None -> fail(session, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            is InputEvent.Error -> fail(session, SpeechRecognizer.ERROR_SERVER)
+            is InputEvent.Partial -> Unit
         }
     }
 
@@ -144,15 +126,26 @@ class SttService : RecognitionService() {
     }
 
     override fun onCancel(listener: Callback) {
-        if (sessionActive.getAndSet(false)) {
-            sttInputDevice.stopListening()
-        }
+        val session = active ?: return
+        if (session.callback !== listener) return
+        active = null
+        session.control?.end(cancel = true)
     }
 
     override fun onStopListening(listener: Callback) {
-        if (sessionActive.get()) {
-            sttInputDevice.stopListening()
-        }
+        val session = active ?: return
+        if (session.callback !== listener) return
+        val control = session.control
+        if (control == null) fail(session, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+        else control.end(cancel = false)
+    }
+
+    override fun onDestroy() {
+        val session = active
+        active = null
+        session?.control?.end(cancel = true)
+        scope.cancel()
+        super.onDestroy()
     }
 
     companion object {

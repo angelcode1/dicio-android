@@ -3,10 +3,8 @@ package org.stypox.dicio.skills.timer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
-import android.util.Log
 import androidx.annotation.StringRes
 import java.time.Duration
-import java.util.Collections
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.dicio.skill.context.SkillContext
@@ -20,15 +18,15 @@ import org.stypox.dicio.sentences.Sentences.Timer
 import org.stypox.dicio.util.StringUtils
 import org.stypox.dicio.util.getString
 
-// TODO cleanup this skill and use a service to manage timers
 class TimerSkill(
     correspondingSkillInfo: SkillInfo,
     data: StandardRecognizerData<Timer>,
     private val yesNoData: StandardRecognizerData<Sentences.UtilYesNo>,
 ) : StandardRecognizerSkill<Timer>(correspondingSkillInfo, data) {
 
-    override suspend fun generateOutput(ctx: SkillContext, inputData: Timer): SkillOutput {
-        return when (inputData) {
+    override suspend fun generateOutput(ctx: SkillContext, inputData: Timer): SkillOutput = withContext(Dispatchers.Main.immediate) {
+        restoreTimers(ctx)
+        when (inputData) {
             is Timer.Set -> {
                 if (inputData.duration == null) {
                     TimerOutput.SetAskDuration { setTimer(ctx, it, inputData.name) }
@@ -39,7 +37,9 @@ class TimerSkill(
             is Timer.Query -> queryTimer(ctx, inputData.name)
             is Timer.Cancel -> {
                 if (inputData.name == null && timerCount() > 1) {
-                    TimerOutput.ConfirmCancel(yesNoData) { cancelTimer(ctx, null) }
+                    TimerOutput.ConfirmCancel(yesNoData) {
+                        withContext(Dispatchers.Main.immediate) { cancelTimer(ctx, null) }
+                    }
                 } else {
                     cancelTimer(ctx, inputData.name)
                 }
@@ -47,74 +47,76 @@ class TimerSkill(
         }
     }
 
-    private suspend fun setTimer(
-        ctx: SkillContext,
-        duration: Duration,
-        name: String?,
-    ): SkillOutput {
-        var ringtone: Ringtone? = null
-
-        val setTimer = withContext(Dispatchers.Main) {
-            SetTimer(
-                duration = duration,
-                name = name,
-                onMillisTickCallback = { milliseconds ->
-                    if (milliseconds < 0 && ringtone?.isPlaying == false) {
-                        ringtone?.play()
-                    }
-                },
-                onSecondsTickCallback = { seconds ->
-                    if (seconds <= 5) {
-                        ctx.speechOutputDevice.speak(
-                            ctx.parserFormatter!!
-                                .pronounceNumber(seconds.toDouble())
-                                .get()
-                        )
-                    }
-                },
-                onExpiredCallback = { theName ->
-                    // initialize ringtone when the timer has expired (play will be called right after)
-                    ringtone = RingtoneManager.getActualDefaultRingtoneUri(
-                        ctx.android, RingtoneManager.TYPE_ALARM
-                    )
-                        ?.let { RingtoneManager.getRingtone(ctx.android, it) }
-                        ?.also {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                // on older API versions it is looped manually in onMillisTickCallback
-                                it.isLooping = true
-                            }
-                            it.play()
-                        }
-
-                    if (ringtone == null) {
-                        // we could not load a ringtone, so we can announce via speech instead
-                        ctx.speechOutputDevice.speak(
-                            formatStringWithName(
-                                ctx.android,
-                                theName,
-                                R.string.skill_timer_expired,
-                                R.string.skill_timer_expired_name
-                            )
-                        )
-                    }
-                },
-                onCancelCallback = { timerToCancel ->
-                    ringtone?.stop()
-                    ringtone = null
-                    synchronized(SET_TIMERS) {
-                        SET_TIMERS.removeIf { timer -> timer === timerToCancel }
-                    }
-                }
-            )
+    private suspend fun setTimer(ctx: SkillContext, duration: Duration, name: String?): SkillOutput =
+        withContext(Dispatchers.Main.immediate) {
+            val record = TimerAlarms.create(ctx.android, duration.toMillis(), name)
+            val timer = attachTimer(ctx, record)
+            TimerOutput.Set(duration.toMillis(), { timer.displayMillis() }, name)
         }
 
-        synchronized(SET_TIMERS) { SET_TIMERS.add(setTimer) }
+    private fun restoreTimers(ctx: SkillContext) {
+        for (record in TimerAlarms.records(ctx.android)) {
+            if (record.id !in activeTimers) attachTimer(ctx, record)
+        }
+    }
 
-        return TimerOutput.Set(
-            duration.toMillis(),
-            setTimer.lastTickMillisState,
-            name,
+    private fun attachTimer(ctx: SkillContext, record: TimerRecord): SetTimer {
+        var ringtone: Ringtone? = null
+        val duration = Duration.ofMillis(record.remaining(ctx.android).coerceAtLeast(0))
+        val timer = SetTimer(
+            duration = duration,
+            name = record.name,
+            onMillisTickCallback = { milliseconds ->
+                if (milliseconds < 0 && ringtone?.isPlaying == false) {
+                    ringtone?.play()
+                }
+            },
+            onSecondsTickCallback = { seconds ->
+                if (seconds <= 5) {
+                    ctx.speechOutputDevice.speak(
+                        ctx.parserFormatter!!
+                            .pronounceNumber(seconds.toDouble())
+                            .get()
+                    )
+                }
+            },
+            onExpiredCallback = { theName ->
+                TimerAlarms.remove(ctx.android, record.id)
+                // initialize ringtone when the timer has expired (play will be called right after)
+                ringtone = RingtoneManager.getActualDefaultRingtoneUri(
+                    ctx.android, RingtoneManager.TYPE_ALARM
+                )
+                    ?.let { RingtoneManager.getRingtone(ctx.android, it) }
+                    ?.also {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            // on older API versions it is looped manually in onMillisTickCallback
+                            it.isLooping = true
+                        }
+                        it.play()
+                    }
+
+                if (ringtone == null) {
+                    // we could not load a ringtone, so we can announce via speech instead
+                    ctx.speechOutputDevice.speak(
+                        formatStringWithName(
+                            ctx.android,
+                            theName,
+                            R.string.skill_timer_expired,
+                            R.string.skill_timer_expired_name
+                        )
+                    )
+                }
+            },
+            onCancelCallback = {
+                ringtone?.stop()
+                ringtone = null
+                activeTimers.remove(record.id)
+                TimerAlarms.remove(ctx.android, record.id)
+            }
         )
+        activeTimers[record.id] = timer
+        timer.start()
+        return timer
     }
 
     private fun cancelTimer(ctx: SkillContext, name: String?): SkillOutput {
@@ -138,10 +140,6 @@ class TimerSkill(
             // the shared list, potentially on another thread.
             for (setTimer in timers) {
                 setTimer.cancel()
-            }
-            if (timerCount() != 0) {
-                Log.w(TAG, "Calling cancel() on all timers did not remove them all from the list")
-                synchronized(SET_TIMERS) { SET_TIMERS.clear() }
             }
         } else {
             val setTimer = getSetTimerWithSimilarName(name)
@@ -207,12 +205,15 @@ class TimerSkill(
     }
 
     companion object {
-        val SET_TIMERS: MutableList<SetTimer> = Collections.synchronizedList(ArrayList())
-        val TAG: String = TimerSkill::class.simpleName!!
+        // All access is on the main looper, including AlarmManager callbacks.
+        private val activeTimers = linkedMapOf<String, SetTimer>()
+        internal fun expireLiveTimer(id: String): Boolean {
+            val timer = activeTimers[id] ?: return false
+            timer.expire()
+            return true
+        }
 
-        private fun timersSnapshot(): List<SetTimer> =
-            synchronized(SET_TIMERS) { SET_TIMERS.toList() }
-
-        private fun timerCount(): Int = synchronized(SET_TIMERS) { SET_TIMERS.size }
+        private fun timersSnapshot(): List<SetTimer> = activeTimers.values.toList()
+        private fun timerCount(): Int = activeTimers.size
     }
 }

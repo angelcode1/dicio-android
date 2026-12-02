@@ -1,5 +1,7 @@
 package org.stypox.dicio.screenshot
 
+import android.content.Context
+import org.stypox.dicio.di.RecognitionControl
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.stypox.dicio.di.SttInputDeviceWrapper
 import org.stypox.dicio.io.input.InputEvent
@@ -11,6 +13,14 @@ class FakeSttInputDeviceWrapper : SttInputDeviceWrapper {
     override fun tryLoad(thenStartListeningEventListener: ((InputEvent) -> Unit)?): Boolean {
         return true
     }
+
+    override suspend fun awaitInitialized() = Unit
+
+    override fun startServiceRecognition(
+        context: Context,
+        languageTag: String?,
+        listener: (InputEvent) -> Unit,
+    ): RecognitionControl? = null
 
     override fun stopListening() {
     }
